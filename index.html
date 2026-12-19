@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-skin="glass" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Yukie ACG 服务器状态 · yukie.moe 连通性检测</title>
+  <meta name="description" content="Yukie ACG（yukie.moe）服务器状态页：实时探测主站首页、论坛导读、头像服务的连通性与往返耗时，展示延迟趋势、可用率与最近检测记录。支持液态玻璃、像素、千禧复古三套风格切换。">
+  <meta name="keywords" content="Yukie ACG, yukie.moe, 服务器状态, 连通性检测, 网站监控, 液态玻璃, 像素风格, 千禧复古, Y2K">
+  <meta name="author" content="Yukie ACG">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#eef1ff">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Yukie ACG 服务器状态">
+  <meta property="og:title" content="Yukie ACG 服务器状态 · yukie.moe 连通性检测">
+  <meta property="og:description" content="实时探测 yukie.moe 各入口的连通性与延迟，支持液态玻璃 / 像素 / 千禧复古三套风格。">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" type="image/jpeg" href="./assets/favicon.jpg">
+  <link rel="apple-touch-icon" href="./assets/favicon.jpg">
+
+  <!-- 首屏前确定风格与配色，避免闪烁；支持 ?skin=glass|pixel|y2k、?theme=dark|light、?fx=0、?mock=... 调试参数 -->
+  <script>
+    (function () {
+      var root = document.documentElement;
+      root.classList.add("js");
+      try {
+        var q = new URLSearchParams(location.search);
+        var skins = ["glass", "pixel", "y2k"];
+        var skin = q.get("skin");
+        if (skins.indexOf(skin) === -1) skin = localStorage.getItem("yukie-nav:skin");
+        if (skins.indexOf(skin) === -1) skin = "glass";
+        root.dataset.skin = skin;
+        var t = q.get("theme");
+        if (skin === "glass") {
+          if (t !== "dark" && t !== "light") {
+            t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+          }
+          root.dataset.theme = t;
+        } else {
+          root.dataset.theme = "light";
+        }
+        if (q.get("fx") === "0") root.dataset.fx = "off";
+        if (q.get("mock")) root.dataset.mock = q.get("mock");
+      } catch (e) {
+        root.dataset.skin = "glass";
+        root.dataset.theme = "light";
+      }
+    })();
+  </script>
+
+  <link rel="stylesheet" href="./assets/style.css">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebSite",
+      "name": "Yukie ACG 服务器状态",
+      "alternateName": "Yukie ACG Status",
+      "url": "https://www.yukie.moe/",
+      "description": "Yukie ACG（yukie.moe）服务器连通性检测页面，实时展示延迟趋势、可用率与最近检测记录。",
+      "inLanguage": "zh-CN"
+    }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <!-- ===== 背景：渐变 / 光球 / 网格 / 皮肤装饰 / 粒子画布 / CRT 扫描线 / 噪点 ===== -->
+  <div class="bg" aria-hidden="true">
+    <div class="bg-base"></div>
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+    <div class="orb orb-4"></div>
+    <div class="orb orb-5"></div>
+    <div class="bg-grid"></div>
+    <div class="bg-deco">
+      <div class="deco-pixel">
+        <span class="px-moon"></span>
+        <span class="px-cloud px-cloud-1"></span>
+        <span class="px-cloud px-cloud-2"></span>
+      </div>
+      <div class="deco-y2k">
+        <span class="y2k-cd"></span>
+        <span class="y2k-star y2k-star-1"></span>
+        <span class="y2k-star y2k-star-2"></span>
+        <span class="y2k-star y2k-star-3"></span>
+        <span class="y2k-floor"></span>
+      </div>
+    </div>
+    <canvas id="fx"></canvas>
+    <div class="bg-scan"></div>
+    <div class="bg-noise"></div>
+  </div>
+
+  <!-- ===== 顶部玻璃导航栏 ===== -->
+  <header class="topbar" id="top">
+    <div class="topbar-inner glass">
+      <a class="brand" href="#status" aria-label="Yukie ACG 服务器状态 · 回到顶部">
+        <span class="brand-mark"><img src="./assets/favicon.jpg" alt="" width="40" height="40"></span>
+        <span class="brand-text">
+          <strong>Yukie ACG</strong>
+          <small>STATUS · yukie.moe</small>
+        </span>
+      </a>
+
+      <nav class="topnav" aria-label="主导航">
+        <a href="#status" data-nav="status" class="is-active">状态</a>
+        <a href="#probes" data-nav="probes">探针</a>
+        <a href="#log" data-nav="log">记录</a>
+        <a href="#about" data-nav="about">关于</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="status-mini glass-pill" id="miniStatus" type="button" data-state="idle" title="查看服务器连通状态">
+          <span class="dot" aria-hidden="true"></span>
+          <span class="mini-text" id="miniStatusText">检测中</span>
+        </button>
+
+        <div class="skin-switch" id="skinSwitch" role="group" aria-label="切换界面风格">
+          <button class="skin-btn" type="button" data-skin-btn="glass" title="液态玻璃风格" aria-pressed="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="m18.6 15 .7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7z"/></svg>
+            <span>玻璃</span>
+          </button>
+          <button class="skin-btn" type="button" data-skin-btn="pixel" title="像素风格" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7"/><rect x="13.5" y="3.5" width="7" height="7"/><rect x="3.5" y="13.5" width="7" height="7" fill="currentColor" stroke="none"/><rect x="13.5" y="13.5" width="7" height="7"/></svg>
+            <span>像素</span>
+          </button>
+          <button class="skin-btn" type="button" data-skin-btn="y2k" title="千禧复古风格" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.4"/><path d="M8.4 6.1a7.2 7.2 0 0 0-2.5 3.5"/><path d="M15.6 17.9a7.2 7.2 0 0 0 2.5-3.5"/></svg>
+            <span>千禧</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <noscript>
+      <div class="noscript glass">
+        <strong>需要启用 JavaScript：</strong>服务器连通检测、延迟曲线与检测记录依赖脚本。你也可以直接访问
+        <a href="https://www.yukie.moe/">https://www.yukie.moe/</a> 确认站点状态。
+      </div>
+    </noscript>
+
+    <!-- ===== 首屏：服务器状态主面板 ===== -->
+    <section class="section page-home" id="status" aria-labelledby="pageTitle">
+      <header class="page-head">
+        <div class="page-head-copy">
+          <span class="kicker">SERVER STATUS</span>
+          <h1 id="pageTitle">yukie.moe <span class="grad-text">服务状态</span></h1>
+          <p class="page-lead">实时检测 Yukie ACG 各入口的连通性与往返耗时——从你的浏览器直接探测，定时自动刷新，掉线即时提醒。</p>
+        </div>
+        <div class="page-head-actions">
+          <label class="select-pill glass-pill" for="intervalSelect">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.2v5l3.2 2"/></svg>
+            <span>自动刷新</span>
+            <span class="select-wrap">
+              <select id="intervalSelect" aria-label="自动刷新间隔">
+                <option value="10000">每 10 秒</option>
+                <option value="30000">每 30 秒</option>
+                <option value="60000">每 60 秒</option>
+                <option value="0">已关闭</option>
+              </select>
+              <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </label>
+          <button class="btn btn-primary btn-sm" id="probeNow" type="button">
+            <svg class="probe-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.6 12h4l2.6-6.6 4.6 13.2 2.6-6.6h5"/></svg>
+            <span id="probeNowText">立即检测</span>
+          </button>
+          <a class="btn btn-glass btn-sm btn-site" href="https://www.yukie.moe/" target="_blank" rel="noopener noreferrer">
+            <span>进入网站</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+          </a>
+        </div>
+      </header>
+
+      <article class="status-main glass reveal" id="statusCard" data-state="idle" aria-busy="true">
+        <div class="status-hero">
+          <div class="status-orb" aria-hidden="true">
+            <span class="orb-glow"></span>
+            <span class="orb-ring r1"></span>
+            <span class="orb-ring r2"></span>
+            <span class="orb-spin"></span>
+            <span class="orb-core">
+              <svg class="orb-ico ico-idle" viewBox="0 0 24 24"><path d="M2.6 12h4l2.6-6.6 4.6 13.2 2.6-6.6h5"/></svg>
+              <svg class="orb-ico ico-online" viewBox="0 0 24 24"><path d="m5 12.6 4.4 4.4L19 7.4"/></svg>
+              <svg class="orb-ico ico-degraded" viewBox="0 0 24 24"><path d="M12 3.6 2.9 19.4h18.2z"/><path d="M12 9.6v4.6"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+              <svg class="orb-ico ico-offline" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.6 8.6 6.8 6.8M15.4 8.6l-6.8 6.8"/></svg>
+            </span>
+          </div>
+          <div class="status-summary">
+            <span class="status-kicker">www.yukie.moe</span>
+            <div class="status-label" id="statusLabel" aria-live="polite">正在检测…</div>
+            <div class="status-sub" id="statusSub">正在连接各入口，请稍候</div>
+          </div>
+        </div>
+
+        <div class="status-chart">
+          <div class="chart-head">
+            <span>延迟趋势</span>
+            <span class="chart-meta" id="chartHint">最近 0 次检测</span>
+          </div>
+          <svg id="latencyChart" viewBox="0 0 640 190" role="img" aria-label="近期延迟趋势图"></svg>
+          <div class="chart-legend">
+            <span><i class="lg lg-ok"></i>连通</span>
+            <span><i class="lg lg-bad"></i>不可达</span>
+            <span><i class="lg lg-avg"></i>平均线</span>
+            <span class="chart-unit">单位：毫秒</span>
+          </div>
+        </div>
+
+        <div class="status-metrics">
+          <div class="metric">
+            <span class="metric-num" id="metricRtt">--<small>ms</small></span>
+            <span class="metric-cap">当前延迟</span>
+          </div>
+          <div class="metric">
+            <span class="metric-num" id="metricAvg">--<small>ms</small></span>
+            <span class="metric-cap">平均延迟</span>
+          </div>
+          <div class="metric">
+            <span class="metric-num" id="metricUptime">--<small>%</small></span>
+            <span class="metric-cap">近期可用率</span>
+          </div>
+          <div class="metric">
+            <span class="metric-num" id="metricCount">--<small>次</small></span>
+            <span class="metric-cap">样本记录</span>
+          </div>
+        </div>
+
+        <footer class="status-foot">
+          <span>最近检测：<b id="lastCheck">--</b></span>
+          <span>下次刷新：<b id="nextCheck">--</b></span>
+          <span class="status-mode"><i aria-hidden="true"></i>浏览器端探针 · 不读取页面内容</span>
+        </footer>
+      </article>
+    </section>
+
+    <!-- ===== 入口探针 ===== -->
+    <section class="section" id="probes" aria-labelledby="probesTitle">
+      <header class="section-head">
+        <div class="section-head-copy">
+          <span class="kicker">ENDPOINTS</span>
+          <h2 id="probesTitle">入口探针</h2>
+          <p>同时对 3 个入口发起探测：主站首页决定整体状态，其余入口用于发现局部异常。</p>
+        </div>
+      </header>
+      <div class="endpoints-grid" id="endpointList"></div>
+    </section>
+
+    <!-- ===== 最近检测记录 ===== -->
+    <section class="section" id="log" aria-labelledby="logTitle">
+      <header class="section-head">
+        <div class="section-head-copy">
+          <span class="kicker">ACTIVITY</span>
+          <h2 id="logTitle">最近检测记录</h2>
+          <p>主站首页在本浏览器中的检测历史，最多保留 30 条，仅保存在本地，展示最近 8 条。</p>
+        </div>
+        <button class="btn btn-glass btn-sm btn-clear" id="clearHistory" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7M6.5 7l.8 12a1.6 1.6 0 0 0 1.6 1.5h6.2a1.6 1.6 0 0 0 1.6-1.5l.8-12M10 11v5.5M14 11v5.5"/></svg>
+          <span>清空记录</span>
+        </button>
+      </header>
+      <div class="log-card glass reveal">
+        <ul class="log-list" id="logList"></ul>
+        <div class="log-empty" id="logEmpty" hidden>
+          <div class="log-empty-face" aria-hidden="true">(´･ω･`)</div>
+          <p>还没有检测记录，点击上方「立即检测」开始吧。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== 关于 ===== -->
+    <section class="section" id="about" aria-labelledby="aboutTitle">
+      <header class="section-head">
+        <div class="section-head-copy">
+          <span class="kicker">ABOUT</span>
+          <h2 id="aboutTitle">关于这个状态页</h2>
+          <p>一个只做连通检测的轻量静态页，认识一下它的能力和边界。</p>
+        </div>
+      </header>
+
+      <article class="about-card glass reveal">
+        <div class="about-brand">
+          <span class="about-logo"><img src="./assets/logo.png" alt="Yukie ACG" width="696" height="233"></span>
+          <div>
+            <h3>Yukie ACG</h3>
+            <p class="about-desc">动漫、游戏、音乐资源分享和交流论坛。本页是它的服务器状态指示牌，不承载社区内容。</p>
+          </div>
+          <div class="tag-cloud" id="tagCloud" aria-label="站点关键词"></div>
+          <div class="about-actions">
+            <a class="btn btn-primary btn-sm" href="https://www.yukie.moe/" target="_blank" rel="noopener noreferrer">
+              <span>进入 Yukie ACG</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h14M13 6.5l5.5 5.5-5.5 5.5"/></svg>
+            </a>
+            <button class="btn btn-glass btn-sm" id="copySite" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16V5a2 2 0 0 1 2-2h11"/></svg>
+              <span id="copySiteText">复制网址</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="about-info">
+          <h4 class="about-h4">这个页面能做什么</h4>
+          <ul class="feature-list" id="featureList"></ul>
+          <div class="principle-note">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.4"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></svg>
+            <p>
+              <b>检测原理：</b>用浏览器 <code>no-cors</code> 探针直接请求各入口，只判断能否建立连接并记录往返耗时，不读取页面内容。
+              结果受你当前的网络与代理环境影响，仅代表「从你这里访问」的体验，不等同于服务器端监控。
+            </p>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- ===== 页脚 ===== -->
+  <footer class="footer">
+    <div class="footer-inner glass">
+      <p class="footer-copy">© 2026 <a href="https://www.yukie.moe/" target="_blank" rel="noopener noreferrer">Yukie ACG</a> · 服务器状态页</p>
+      <div class="footer-links">
+        <a href="https://icp.gov.moe/?keyword=20249394" target="_blank" rel="noopener noreferrer">萌ICP备20249394号</a>
+        <span class="sep" aria-hidden="true">·</span>
+        <a href="https://www.discuz.vip" target="_blank" rel="noopener noreferrer">Powered by Discuz! X3.4</a>
+      </div>
+      <div class="footer-actions">
+        <button class="link-btn" id="fxToggle" type="button" aria-pressed="true">粒子特效：开</button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ===== 移动端底部 Dock ===== -->
+  <nav class="dock glass" aria-label="快捷导航">
+    <a href="#status" data-nav="status" class="is-active">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.6 12h4l2.6-6.6 4.6 13.2 2.6-6.6h5"/></svg>
+      <span>状态</span>
+    </a>
+    <a href="#probes" data-nav="probes">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.4" y="4" width="17.2" height="6.4" rx="2"/><rect x="3.4" y="13.6" width="17.2" height="6.4" rx="2"/><circle cx="7.2" cy="7.2" r=".9" fill="currentColor" stroke="none"/><circle cx="7.2" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
+      <span>探针</span>
+      <i class="dock-dot" id="dockStatusDot" aria-hidden="true"></i>
+    </a>
+    <a href="#log" data-nav="log">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6.5h12M8 12h12M8 17.5h12"/><circle cx="4" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="17.5" r="1" fill="currentColor" stroke="none"/></svg>
+      <span>记录</span>
+    </a>
+    <a href="#about" data-nav="about">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.4"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></svg>
+      <span>关于</span>
+    </a>
+  </nav>
+
+  <button class="to-top glass" id="toTop" type="button" aria-label="回到顶部" title="回到顶部">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+  </button>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+  <script src="./assets/data.js" defer></script>
+  <script src="./assets/app.js" defer></script>
+</body>
+</html>
