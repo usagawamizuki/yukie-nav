@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-31T04:30:00.000Z",
+  "updatedAt": "2026-12-31T06:15:46.375Z",
   "detection": true,
-  "interval": 30000,
+  "interval": 60000,
   "modules": {
     "home": true,
     "guide": true,
