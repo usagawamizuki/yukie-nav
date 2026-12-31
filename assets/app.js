@@ -31,8 +31,10 @@
   var KEYS = {
     skin: "yukie-nav:skin",
     fx: "yukie-nav:fx",
-    interval: "yukie-nav:interval",
-    history: "yukie-nav:history"
+    history: "yukie-nav:history",
+    adminSession: "yukie-nav:admin-session",
+    adminGuard: "yukie-nav:admin-guard",
+    ghToken: "yukie-nav:gh-token"
   };
 
   function getStore(key) {
@@ -595,13 +597,14 @@
   /* ---------- 6. 服务器连通检测 ---------- */
   var probeCfg = CFG.probe;
   var P = {
-    overall: "idle",           // idle | probing | online | degraded | offline
+    overall: "idle",           // idle | probing | online | degraded | offline | paused
     busy: false,
+    cfgVersion: 0,
     endpoints: probeCfg.endpoints.map(function (ep) {
       return {
         id: ep.id, name: ep.name, url: ep.url, hint: ep.hint || "", desc: ep.desc || "",
         icon: ep.icon || "server", accent: ep.accent || "indigo", main: !!ep.main,
-        state: "idle", ms: null, reason: null
+        enabled: true, state: "idle", ms: null, reason: null
       };
     }),
     history: [],
@@ -612,6 +615,167 @@
   };
   var epUI = [];
   var ui = {};
+  var ACFG = null;             // 当前生效的云端管理配置：{ detection, interval, modules, showProbeNow }
+  var DRAFT = null;            // 管理面板里的草稿，点「保存并发布」后才写入仓库
+  var DRAFT_BASE = null;       // 草稿基线（最近一次同步 / 发布的云端配置），用来判断是否有未发布更改
+  var REMOTE = { ok: false, error: "loading", updatedAt: null };
+  var adminUI = {};            // initAdmin 注册的刷新回调
+  var remotePollTimer = 0;
+
+  /* ---------- 云端管理配置（config.json，所有访客共享） ---------- */
+  function defaultAdminConfig() {
+    var defs = CFG.defaults || {};
+    var opts = probeCfg.intervalOptions || [10000, 30000, 60000, 0];
+    var iv = typeof defs.interval === "number" ? defs.interval : probeCfg.interval;
+    if (opts.indexOf(iv) === -1) iv = probeCfg.interval;
+    var cfg = {
+      detection: defs.detection !== false,
+      interval: iv,
+      modules: {},
+      showProbeNow: defs.showProbeNow !== false
+    };
+    P.endpoints.forEach(function (ep) {
+      cfg.modules[ep.id] = !(defs.modules && defs.modules[ep.id] === false);
+    });
+    return cfg;
+  }
+  function normalizeConfig(raw) {
+    var cfg = defaultAdminConfig();
+    if (!raw || typeof raw !== "object") return cfg;
+    var opts = probeCfg.intervalOptions || [10000, 30000, 60000, 0];
+    if (typeof raw.detection === "boolean") cfg.detection = raw.detection;
+    if (typeof raw.showProbeNow === "boolean") cfg.showProbeNow = raw.showProbeNow;
+    if (typeof raw.interval === "number" && opts.indexOf(raw.interval) !== -1) cfg.interval = raw.interval;
+    if (raw.modules && typeof raw.modules === "object") {
+      P.endpoints.forEach(function (ep) {
+        if (typeof raw.modules[ep.id] === "boolean") cfg.modules[ep.id] = raw.modules[ep.id];
+      });
+    }
+    return cfg;
+  }
+  function copyConfig(cfg) {
+    return {
+      detection: !!cfg.detection,
+      interval: cfg.interval,
+      showProbeNow: !!cfg.showProbeNow,
+      modules: Object.assign({}, cfg.modules)
+    };
+  }
+  function sameConfig(a, b) {
+    if (!a || !b) return false;
+    if (a.detection !== b.detection || a.interval !== b.interval || a.showProbeNow !== b.showProbeNow) return false;
+    for (var id in a.modules) { if (a.modules[id] !== b.modules[id]) return false; }
+    return true;
+  }
+  function adminDraftDirty() {
+    return !!(DRAFT && DRAFT_BASE && !sameConfig(DRAFT, DRAFT_BASE));
+  }
+  function syncIntervalSelect() {
+    var sel = $("#intervalSelect");
+    if (sel) sel.value = String(P.interval);
+  }
+
+  function fetchRemoteConfig() {
+    return new Promise(function (resolve) {
+      if (!window.fetch || (window.location && window.location.protocol === "file:")) {
+        resolve({ ok: false, config: null, updatedAt: null, error: "unavailable" });
+        return;
+      }
+      var ctrl = null, done = false;
+      try { ctrl = new AbortController(); } catch (e) {}
+      var timer = 0;
+      function finish(res) {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        resolve(res);
+      }
+      timer = window.setTimeout(function () {
+        if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+        finish({ ok: false, config: null, updatedAt: null, error: "timeout" });
+      }, 3000);
+      var adm = CFG.admin || {};
+      fetch("./" + (adm.configPath || "config.json") + "?t=" + Date.now(), {
+        cache: "no-store",
+        credentials: "omit",
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function (r) {
+        if (!r.ok) throw new Error("http-" + r.status);
+        return r.json();
+      }).then(function (data) {
+        finish({
+          ok: true,
+          config: normalizeConfig(data),
+          updatedAt: data && typeof data.updatedAt === "string" ? data.updatedAt : null,
+          error: null
+        });
+      }).catch(function (err) {
+        finish({ ok: false, config: null, updatedAt: null, error: (err && err.message) || "network" });
+      });
+    });
+  }
+
+  /* 把一份新配置应用到检测运行时（不写仓库） */
+  function applyRuntimeConfig(next) {
+    var prevPaused = isPaused();
+    var prevInterval = P.interval;
+    var prevEnabled = {};
+    P.endpoints.forEach(function (ep) { prevEnabled[ep.id] = ep.enabled; });
+
+    ACFG = copyConfig(next);
+    P.endpoints.forEach(function (ep) { ep.enabled = ACFG.modules[ep.id] !== false; });
+    if (ui.probeNow) ui.probeNow.hidden = !ACFG.showProbeNow;
+    P.interval = ACFG.interval;
+    syncIntervalSelect();
+
+    var enabledChanged = P.endpoints.some(function (ep) { return prevEnabled[ep.id] !== ep.enabled; });
+    if (isPaused()) { pauseDetection(); return; }
+    if (prevPaused) { resumeDetection(); return; }
+    if (enabledChanged) { applyModules(); return; }
+    if (P.interval !== prevInterval) {
+      if (!P.interval) { window.clearTimeout(P.timer); P.nextAt = 0; updateCountdown(); }
+      else if (!P.busy) scheduleNext();
+    }
+  }
+
+  function refreshRemoteConfig() {
+    if (document.hidden) return;
+    fetchRemoteConfig().then(function (res) {
+      if (!res.ok) {
+        REMOTE.ok = false;
+        REMOTE.error = res.error;
+        if (adminUI.onRemote) adminUI.onRemote();
+        return;
+      }
+      REMOTE.ok = true;
+      REMOTE.error = null;
+      REMOTE.updatedAt = res.updatedAt;
+      if (!sameConfig(res.config, ACFG)) {
+        var editing = adminDraftDirty();
+        applyRuntimeConfig(res.config);
+        if (editing) toast("云端配置已更新；你有未发布的草稿，发布时可能覆盖新配置", "degraded");
+        else toast("已同步云端检测设置", "idle");
+        if (adminUI.onConfig) adminUI.onConfig(false);
+      } else if (adminUI.onRemote) {
+        adminUI.onRemote();
+      }
+    });
+  }
+  function startConfigPoll() {
+    window.clearInterval(remotePollTimer);
+    remotePollTimer = window.setInterval(refreshRemoteConfig, 60000);
+  }
+
+  function activeEndpoints() {
+    return P.endpoints.filter(function (e) { return e.enabled; });
+  }
+  function primaryEndpoint() {
+    var act = activeEndpoints();
+    return act.filter(function (e) { return e.main; })[0] || act[0] || null;
+  }
+  function isPaused() {
+    return !!(ACFG && (!ACFG.detection || activeEndpoints().length === 0));
+  }
 
   function probeOne(ep) {
     return new Promise(function (resolve) {
@@ -666,6 +830,7 @@
       var card = document.createElement("article");
       card.className = "probe glass tilt";
       card.setAttribute("data-state", "idle");
+      card.setAttribute("data-id", ep.id);
       card.setAttribute("data-tilt", "6");
       card.style.setProperty("--a", acc[0]);
       card.style.setProperty("--b", acc[1]);
@@ -709,6 +874,10 @@
       u.note.textContent = ep.reason === "timeout" ? "连接超时" : "连接失败";
       u.badge.textContent = "不可达";
       ratio = 100;
+    } else if (ep.state === "disabled") {
+      u.ms.innerHTML = "--<small>ms</small>";
+      u.note.textContent = "已停用";
+      u.badge.textContent = "已停用";
     } else if (ep.state === "probing") {
       u.ms.innerHTML = "--<small>ms</small>";
       u.note.textContent = "正在探测…";
@@ -753,7 +922,17 @@
   }
 
   function describeOverall(state) {
-    var main = P.endpoints.filter(function (e) { return e.main; })[0] || P.endpoints[0];
+    var main = primaryEndpoint();
+    if (state === "paused") {
+      var masterOff = !!(ACFG && !ACFG.detection);
+      return {
+        label: "检测已暂停", short: "已暂停",
+        sub: masterOff ? "检测总开关已关闭，可在管理后台重新开启" : "所有检测模块均已停用，可在管理后台重新开启"
+      };
+    }
+    if (!main) {
+      return { label: "正在检测…", short: "检测中", sub: "正在连接各入口，请稍候" };
+    }
     if (state === "online") {
       return {
         label: "服务器在线", short: "在线",
@@ -761,12 +940,12 @@
       };
     }
     if (state === "degraded") {
-      var bad = P.endpoints.filter(function (e) { return !e.main && e.state === "offline"; }).map(function (e) { return "「" + e.name + "」"; });
+      var bad = activeEndpoints().filter(function (e) { return e !== main && e.state === "offline"; }).map(function (e) { return "「" + e.name + "」"; });
       var badText = bad.length > 1 ? bad[0] + "等 " + bad.length + " 个入口" : (bad[0] || "部分入口");
-      return {
-        label: "部分服务异常", short: "部分异常",
-        sub: (main.ms ? "主站可正常访问（" + main.ms + " ms），但" : "主站可访问，但") + badText + "暂时无法连通"
-      };
+      var okText = main.main
+        ? (main.ms ? "主站可正常访问（" + main.ms + " ms），但" : "主站可访问，但")
+        : ("「" + main.name + "」可正常访问" + (main.ms ? "（" + main.ms + " ms）" : "") + "，但");
+      return { label: "部分服务异常", short: "部分异常", sub: okText + badText + "暂时无法连通" };
     }
     if (state === "offline") {
       return {
@@ -879,6 +1058,7 @@
 
   function updateCountdown() {
     if (!ui.nextCheck) return;
+    if (P.overall === "paused") { ui.nextCheck.textContent = "已暂停"; return; }
     if (!P.interval) { ui.nextCheck.textContent = "已关闭"; return; }
     if (!P.nextAt) { ui.nextCheck.textContent = "--"; return; }
     if (P.busy) { ui.nextCheck.textContent = "检测中…"; return; }
@@ -888,7 +1068,7 @@
 
   function renderStatus() {
     var state = P.overall;
-    var main = P.endpoints.filter(function (e) { return e.main; })[0] || P.endpoints[0];
+    var main = primaryEndpoint();
     var info = describeOverall(state);
 
     if (ui.card) {
@@ -901,11 +1081,12 @@
     }
     if (ui.miniText) ui.miniText.textContent = info.short;
     if (ui.dockDot) ui.dockDot.setAttribute("data-state", state);
+    if (ui.probeNow) ui.probeNow.title = state === "paused" ? "检测已暂停，请先在管理后台开启" : "";
 
     if (ui.label) ui.label.textContent = info.label;
     if (ui.sub) ui.sub.textContent = info.sub;
 
-    if (ui.rtt) ui.rtt.innerHTML = fmtMetric(main.state === "online" && main.ms != null ? main.ms : null, "ms");
+    if (ui.rtt) ui.rtt.innerHTML = fmtMetric(main && main.state === "online" && main.ms != null ? main.ms : null, "ms");
     var okHist = P.history.filter(function (h) { return h.ok && h.ms != null; });
     var avg = okHist.length ? Math.round(okHist.reduce(function (sum, h) { return sum + h.ms; }, 0) / okHist.length) : null;
     if (ui.avg) ui.avg.innerHTML = fmtMetric(avg, "ms");
@@ -923,13 +1104,13 @@
   function setBusyVisual(busy) {
     if (!ui.probeNow) return;
     ui.probeNow.classList.toggle("is-busy", !!busy);
-    ui.probeNow.disabled = !!busy;
+    ui.probeNow.disabled = !!busy || P.overall === "paused";
     if (ui.probeNowText) ui.probeNowText.textContent = busy ? "检测中…" : "立即检测";
   }
 
   function scheduleNext() {
     window.clearTimeout(P.timer);
-    if (!P.interval) { P.nextAt = 0; updateCountdown(); return; }
+    if (!P.interval || isPaused()) { P.nextAt = 0; updateCountdown(); return; }
     /* 离线时缩短重试间隔，尽快发现恢复 */
     var wait = (P.overall === "offline" && P.interval > 15000) ? 15000 : P.interval;
     P.nextAt = Date.now() + wait;
@@ -937,19 +1118,104 @@
     updateCountdown();
   }
 
+  /* ---------- 管理配置对检测运行时的影响 ---------- */
+  function pauseDetection() {
+    window.clearTimeout(P.timer);
+    P.nextAt = 0;
+    P.cfgVersion++;
+    P.busy = false;
+    P.overall = "paused";
+    P.endpoints.forEach(function (ep, i) {
+      ep.state = "disabled";
+      ep.ms = null;
+      ep.reason = null;
+      syncEndpoint(i);
+    });
+    setBusyVisual(false);
+    renderStatus();
+  }
+
+  function resumeDetection() {
+    if (!ACFG || !ACFG.detection || activeEndpoints().length === 0) { pauseDetection(); return; }
+    P.cfgVersion++;
+    P.endpoints.forEach(function (ep, i) {
+      if (ep.enabled) { ep.state = "idle"; ep.ms = null; ep.reason = null; }
+      else ep.state = "disabled";
+      syncEndpoint(i);
+    });
+    P.overall = "idle";
+    setBusyVisual(false);
+    renderStatus();
+    runProbe(false);
+  }
+
+  function applyModules() {
+    P.cfgVersion++;
+    if (!ACFG.detection) {
+      P.endpoints.forEach(function (ep, i) {
+        ep.state = "disabled";
+        ep.ms = null;
+        ep.reason = null;
+        syncEndpoint(i);
+      });
+      renderStatus();
+      return;
+    }
+    if (activeEndpoints().length === 0) { pauseDetection(); return; }
+    if (P.overall === "paused") { resumeDetection(); return; }
+    P.endpoints.forEach(function (ep, i) {
+      if (!ep.enabled) { ep.state = "disabled"; ep.ms = null; ep.reason = null; }
+      else if (ep.state === "disabled") { ep.state = "idle"; ep.ms = null; ep.reason = null; }
+      syncEndpoint(i);
+    });
+    if (!P.busy) runProbe(false);
+    else renderStatus();
+  }
+
+  function setDraftModules(ids, enabled) {
+    if (!DRAFT || !ids.length) return false;
+    var changed = false;
+    ids.forEach(function (id) {
+      if (!(id in DRAFT.modules)) return;
+      if (DRAFT.modules[id] !== enabled) { DRAFT.modules[id] = enabled; changed = true; }
+    });
+    return changed;
+  }
+
+  /* 访客临时调整本页刷新间隔（只影响当前页面，不改云端配置） */
+  function setLocalInterval(ms, silent) {
+    P.interval = ms;
+    syncIntervalSelect();
+    if (P.interval && !isPaused()) scheduleNext();
+    else { window.clearTimeout(P.timer); P.nextAt = 0; updateCountdown(); }
+    if (!silent) {
+      toast(P.interval ? "本页自动刷新已设为每 " + P.interval / 1000 + " 秒（仅本次访问）" : "本页自动刷新已关闭（仅本次访问）", "idle");
+    }
+  }
+
   function runProbe(manual) {
     if (P.busy) return;
-    P.busy = true;
+    if (isPaused()) {
+      if (manual) {
+        toast(ACFG && !ACFG.detection ? "检测总开关已关闭，请先在管理后台开启" : "所有检测模块均已停用，请先在管理后台开启模块", "paused");
+      }
+      return;
+    }
+    var targets = [];
+    P.endpoints.forEach(function (ep, i) { if (ep.enabled) targets.push({ ep: ep, i: i }); });
+    if (!targets.length) return;
 
+    P.busy = true;
+    var ver = P.cfgVersion;
     var mock = root.dataset.mock || "";
     var showProbing = manual || P.overall === "idle" || P.overall === "probing";
     if (showProbing) {
       P.overall = "probing";
-      P.endpoints.forEach(function (ep, i) {
-        ep.state = "probing";
-        ep.ms = null;
-        ep.reason = null;
-        syncEndpoint(i);
+      targets.forEach(function (t) {
+        t.ep.state = "probing";
+        t.ep.ms = null;
+        t.ep.reason = null;
+        syncEndpoint(t.i);
       });
       setBusyVisual(true);
       renderStatus();
@@ -963,37 +1229,53 @@
         var baseMs = Math.max(1, parseInt(QUERY.get("ms"), 10) || 128);
         var delay = manual ? 520 : 320;
         window.setTimeout(function () {
-          resolve(P.endpoints.map(function (ep, i) {
-            if (mock === "offline") return { ok: false, ms: null, reason: i === 0 ? "timeout" : "network" };
-            if (mock === "degraded" && i > 0) return { ok: false, ms: null, reason: "timeout" };
-            return { ok: true, ms: baseMs + i * (14 + i * 8), reason: null };
+          resolve(targets.map(function (t, k) {
+            if (mock === "offline") return { ok: false, ms: null, reason: t.ep.main || k === 0 ? "timeout" : "network" };
+            if (mock === "degraded" && !t.ep.main) return { ok: false, ms: null, reason: "timeout" };
+            return { ok: true, ms: baseMs + k * (14 + k * 8), reason: null };
           }));
         }, delay);
       });
     } else {
-      resultsPromise = Promise.all(P.endpoints.map(function (ep) { return probeOne(ep); }));
+      resultsPromise = Promise.all(targets.map(function (t) { return probeOne(t.ep); }));
     }
 
     resultsPromise.then(function (results) {
-      results.forEach(function (r, i) {
-        var ep = P.endpoints[i];
+      if (ver !== P.cfgVersion) {
+        /* 探测期间管理配置发生变化：丢弃本次结果并重跑 */
+        P.busy = false;
+        setBusyVisual(false);
+        if (!isPaused()) runProbe(false);
+        else renderStatus();
+        return;
+      }
+      results.forEach(function (r, k) {
+        var ep = P.endpoints[targets[k].i];
         ep.state = r.ok ? "online" : "offline";
         ep.ms = r.ms;
         ep.reason = r.reason;
-        syncEndpoint(i);
+        syncEndpoint(targets[k].i);
       });
 
-      var mainIdx = 0;
-      P.endpoints.forEach(function (ep, i) { if (ep.main) mainIdx = i; });
-      var mainRes = results[mainIdx];
+      var primary = primaryEndpoint();
+      var primaryIdx = primary ? P.endpoints.indexOf(primary) : -1;
+      var primaryRes = null;
+      targets.forEach(function (t, k) { if (t.i === primaryIdx) primaryRes = results[k]; });
+      if (!primaryRes) {
+        P.busy = false;
+        setBusyVisual(false);
+        renderStatus();
+        return;
+      }
+      var others = targets.filter(function (t) { return t.i !== primaryIdx; });
       var overall;
-      if (!mainRes.ok) overall = "offline";
-      else if (results.every(function (r) { return r.ok; })) overall = "online";
+      if (!primaryRes.ok) overall = "offline";
+      else if (others.every(function (t) { return P.endpoints[t.i].state === "online"; })) overall = "online";
       else overall = "degraded";
 
       P.overall = overall;
       P.lastCheck = Date.now();
-      P.history.push({ t: P.lastCheck, ms: mainRes.ok ? mainRes.ms : null, ok: mainRes.ok });
+      P.history.push({ t: P.lastCheck, ms: primaryRes.ok ? primaryRes.ms : null, ok: primaryRes.ok });
       if (P.history.length > probeCfg.historyLimit) P.history = P.history.slice(-probeCfg.historyLimit);
       if (!mock) saveHistory();
 
@@ -1004,14 +1286,14 @@
 
       /* 状态变化提示 */
       if (manual) {
-        if (overall === "online") toast("检测完成：服务器在线 · " + mainRes.ms + " ms", "online");
-        else if (overall === "degraded") toast("检测完成：主站可达，但部分服务异常", "degraded");
+        if (overall === "online") toast("检测完成：服务器在线 · " + primaryRes.ms + " ms", "online");
+        else if (overall === "degraded") toast("检测完成：主入口可达，但部分服务异常", "degraded");
         else toast("检测完成：无法连通服务器，请检查网络", "offline");
-      } else if (prevOverall !== "probing" && prevOverall !== "idle") {
+      } else if (prevOverall !== "probing" && prevOverall !== "idle" && prevOverall !== "paused") {
         if (prevOverall !== "offline" && overall === "offline") {
           toast("无法连通 yukie.moe，请检查网络或稍后再试", "offline");
         } else if (prevOverall === "offline" && overall !== "offline") {
-          toast("服务器已恢复连通 · " + mainRes.ms + " ms", "online");
+          toast("服务器已恢复连通 · " + primaryRes.ms + " ms", "online");
         } else if (prevOverall === "online" && overall === "degraded") {
           toast("部分服务响应异常，主站仍可访问", "degraded");
         } else if (prevOverall === "degraded" && overall === "online") {
@@ -1043,13 +1325,20 @@
     ui.clearHistory = $("#clearHistory");
     var intervalSelect = $("#intervalSelect");
 
+    ACFG = defaultAdminConfig();
+    P.interval = ACFG.interval;
     buildEndpoints();
+    P.endpoints.forEach(function (ep, i) {
+      ep.enabled = ACFG.modules[ep.id] !== false;
+      ep.state = ep.enabled ? "idle" : "disabled";
+      syncEndpoint(i);
+    });
+    if (ui.probeNow) ui.probeNow.hidden = !ACFG.showProbeNow;
+
     P.history = loadHistory();
     if (P.history.length) P.lastCheck = P.history[P.history.length - 1].t;
 
-    /* 自动刷新间隔：读取配置与本地记忆，重建下拉项 */
-    var storedInterval = parseInt(getStore(KEYS.interval), 10);
-    if ((probeCfg.intervalOptions || []).indexOf(storedInterval) !== -1) P.interval = storedInterval;
+    /* 自动刷新间隔下拉：默认跟随云端配置，访客手动改动只影响本页 */
     if (intervalSelect) {
       intervalSelect.innerHTML = "";
       (probeCfg.intervalOptions || [10000, 30000, 60000, 0]).forEach(function (ms) {
@@ -1060,10 +1349,9 @@
         intervalSelect.appendChild(opt);
       });
       intervalSelect.addEventListener("change", function () {
-        P.interval = parseInt(intervalSelect.value, 10) || 0;
-        setStore(KEYS.interval, String(P.interval));
-        if (P.interval) scheduleNext(); else { window.clearTimeout(P.timer); P.nextAt = 0; updateCountdown(); }
-        toast(P.interval ? "自动刷新已设为每 " + P.interval / 1000 + " 秒" : "已关闭自动刷新", "idle");
+        var ms = parseInt(intervalSelect.value, 10);
+        if ((probeCfg.intervalOptions || [10000, 30000, 60000, 0]).indexOf(ms) === -1) ms = P.interval;
+        setLocalInterval(ms, false);
       });
     }
 
@@ -1083,33 +1371,560 @@
     /* 每秒刷新倒计时 */
     window.setInterval(updateCountdown, 1000);
 
-    /* 调试 / 预览模式：?mock=online|degraded|offline|probing&ms=128 */
-    if (root.dataset.mock === "probing") {
-      P.overall = "probing";
-      P.endpoints.forEach(function (ep, i) { ep.state = "probing"; syncEndpoint(i); });
-      setBusyVisual(true);
-      renderStatus();
-      return;
-    }
-
-    renderStatus();
-    runProbe(false);
-
     /* 网络状态变化：立即重测并提示 */
     window.addEventListener("offline", function () {
       toast("网络连接已断开", "offline");
-      if (!P.busy) runProbe(false);
+      if (!P.busy && !isPaused()) runProbe(false);
     });
     window.addEventListener("online", function () {
       toast("网络已恢复，正在重新检测…", "idle");
-      if (!P.busy) runProbe(false);
+      if (!P.busy && !isPaused()) runProbe(false);
     });
 
-    /* 回到前台且已超过刷新间隔时补测 */
+    /* 回到前台：同步云端配置；已超过刷新间隔时补测 */
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden || P.busy || !P.interval || !P.lastCheck) return;
+      if (document.hidden) return;
+      refreshRemoteConfig();
+      if (P.busy || !P.interval || !P.lastCheck || isPaused()) return;
       if (Date.now() - P.lastCheck >= P.interval) runProbe(false);
     });
+
+    /* 先展示默认状态；读取 config.json（最多等 3 秒）后再开始探测 */
+    renderStatus();
+    fetchRemoteConfig().then(function (res) {
+      REMOTE.ok = !!res.ok;
+      REMOTE.error = res.error;
+      REMOTE.updatedAt = res.updatedAt;
+      if (res.ok && res.config) {
+        ACFG = copyConfig(res.config);
+        P.endpoints.forEach(function (ep, i) {
+          ep.enabled = ACFG.modules[ep.id] !== false;
+          ep.state = ep.enabled ? "idle" : "disabled";
+          ep.ms = null;
+          ep.reason = null;
+          syncEndpoint(i);
+        });
+        if (ui.probeNow) ui.probeNow.hidden = !ACFG.showProbeNow;
+        P.interval = ACFG.interval;
+        syncIntervalSelect();
+      }
+      if (adminUI.onConfig) adminUI.onConfig(true);
+      startConfigPoll();
+
+      /* 调试 / 预览模式：?mock=online|degraded|offline|probing&ms=128 */
+      if (root.dataset.mock === "probing" && !isPaused()) {
+        P.overall = "probing";
+        P.endpoints.forEach(function (ep, i) {
+          if (ep.enabled) ep.state = "probing";
+          syncEndpoint(i);
+        });
+        setBusyVisual(true);
+        renderStatus();
+        return;
+      }
+
+      if (isPaused()) {
+        pauseDetection();
+        return;
+      }
+
+      renderStatus();
+      runProbe(false);
+    });
+  }
+
+  /* ---------- 8. 管理后台（登录 + 检测控制） ---------- */
+  function ssGet(k) { try { return window.sessionStorage.getItem(k); } catch (e) { return null; } }
+  function ssSet(k, v) { try { window.sessionStorage.setItem(k, v); } catch (e) {} }
+  function ssDel(k) { try { window.sessionStorage.removeItem(k); } catch (e) {} }
+
+  var ADMIN = {
+    lockLimit: 5,
+    lockMs: 60000,
+    sessionMs: 30 * 60 * 1000
+  };
+
+  function adminSessionValid(refresh) {
+    var exp = parseInt(ssGet(KEYS.adminSession), 10) || 0;
+    if (exp > Date.now()) {
+      if (refresh) ssSet(KEYS.adminSession, String(Date.now() + ADMIN.sessionMs));
+      return true;
+    }
+    if (exp) ssDel(KEYS.adminSession);
+    return false;
+  }
+  function adminGuard() {
+    try {
+      var g = JSON.parse(getStore(KEYS.adminGuard) || "null");
+      if (g && typeof g === "object") return { fails: Number(g.fails) || 0, until: Number(g.until) || 0 };
+    } catch (e) {}
+    return { fails: 0, until: 0 };
+  }
+  function saveAdminGuard(g) {
+    try { setStore(KEYS.adminGuard, JSON.stringify(g)); } catch (e) {}
+  }
+
+  /* ---------- 发布到 GitHub：把管理设置写入仓库 config.json ---------- */
+  function b64Encode(str) {
+    var bytes = new TextEncoder().encode(str);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  function ghRequest(path, opts, token) {
+    opts = opts || {};
+    return fetch("https://api.github.com" + path, {
+      method: opts.method || "GET",
+      headers: {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json"
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      cache: "no-store",
+      credentials: "omit"
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) {}
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+  function publishConfig(cfg, token, attempt) {
+    var adm = CFG.admin || {};
+    if (!adm.repo) return Promise.reject({ code: "no-repo" });
+    var branch = adm.branch || "main";
+    var base = "/repos/" + adm.repo + "/contents/" + (adm.configPath || "config.json");
+    return ghRequest(base + "?ref=" + encodeURIComponent(branch), {}, token).then(function (info) {
+      var sha = null;
+      if (info.ok) { sha = info.data && info.data.sha; }
+      else if (info.status !== 404) { throw { code: "gh", status: info.status, data: info.data }; }
+      var body = {
+        message: "chore(config): 更新检测设置",
+        content: b64Encode(JSON.stringify(cfg, null, 2) + "\n"),
+        branch: branch
+      };
+      if (sha) body.sha = sha;
+      return ghRequest(base, { method: "PUT", body: body }, token);
+    }).then(function (res) {
+      if (!res.ok && res.status === 409 && (attempt || 0) < 1) return publishConfig(cfg, token, (attempt || 0) + 1);
+      if (!res.ok) throw { code: "gh", status: res.status, data: res.data };
+      return res.data;
+    });
+  }
+  function ghErrorText(err) {
+    if (!err) return "发布失败，请稍后重试";
+    if (err.code === "no-repo") return "assets/data.js 中未配置 admin.repo";
+    if (err.code !== "gh") return "无法连接 GitHub API，请检查网络或代理";
+    var s = err.status;
+    var rem = err.data && err.data.message ? "（" + err.data.message + "）" : "";
+    if (s === 401) return "GitHub 令牌无效或已过期，请重新生成";
+    if (s === 403) return "令牌没有写入权限，或触发了 GitHub 限流" + rem;
+    if (s === 404) return "找不到仓库或文件：请确认令牌已授权该仓库，且 admin.repo 正确" + rem;
+    if (s === 409) return "config.json 刚被其他会话更新，请重试" + rem;
+    if (s === 422) return "GitHub 校验失败" + rem;
+    return "GitHub 返回错误（HTTP " + s + "）" + rem;
+  }
+  function readGhToken() {
+    return ssGet(KEYS.ghToken) || getStore(KEYS.ghToken) || "";
+  }
+  function removeStore(key) {
+    try { window.localStorage.removeItem(key); } catch (e) {}
+  }
+
+  function initAdmin() {
+    var modal = $("#adminModal"), form = $("#adminLoginForm"), panel = $("#adminPanel");
+    if (!modal || !form || !panel) return;
+    var openBtn = $("#adminOpen"), closeBtn = $("#adminClose");
+    var userIn = $("#adminUser"), passIn = $("#adminPass"), eyeBtn = $("#adminEye");
+    var errBox = $("#adminError"), submitBtn = $("#adminSubmit"), submitText = $("#adminSubmitText");
+    var detSwitch = $("#admDetection"), showSwitch = $("#admShowProbe");
+    var freqWrap = $("#adminFreq"), modsWrap = $("#adminModules"), checkAll = $("#admCheckAll");
+    var startSel = $("#admStartSel"), stopSel = $("#admStopSel");
+    var resetBtn = $("#adminReset"), logoutBtn = $("#adminLogout");
+    var cloudState = $("#admCloudState"), dirtyBadge = $("#admDirty");
+    var tokenIn = $("#admToken"), rememberIn = $("#admRemember"), tokenLink = $("#admTokenLink");
+    var saveBtn = $("#adminSave"), saveText = $("#adminSaveText"), publishMsg = $("#admPublishMsg");
+    var lastFocus = null, submitting = false, saving = false, lockTimer = 0;
+
+    if (!DRAFT) {
+      DRAFT = copyConfig(ACFG || defaultAdminConfig());
+      DRAFT_BASE = copyConfig(DRAFT);
+    }
+    if (tokenLink && CFG.admin && CFG.admin.tokenUrl) tokenLink.href = CFG.admin.tokenUrl;
+
+    function buildFreqChips() {
+      freqWrap.innerHTML = "";
+      (CFG.probe.intervalOptions || [10000, 30000, 60000, 0]).forEach(function (ms) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "adm-chip";
+        b.setAttribute("data-ms", String(ms));
+        b.textContent = ms ? "每 " + ms / 1000 + " 秒" : "关闭";
+        b.addEventListener("click", function () {
+          if (!adminSessionValid(true)) { syncView(); return; }
+          DRAFT.interval = ms;
+          noteDraftChanged();
+          syncAdminControls();
+        });
+        freqWrap.appendChild(b);
+      });
+    }
+
+    function buildModuleRows() {
+      modsWrap.innerHTML = "";
+      P.endpoints.forEach(function (ep) {
+        var row = document.createElement("label");
+        row.className = "adm-mod";
+        row.setAttribute("data-mod", ep.id);
+        row.innerHTML =
+          '<input type="checkbox" class="adm-check" value="' + esc(ep.id) + '" checked>' +
+          '<span class="adm-mod-info">' +
+            '<span class="adm-mod-name">' + esc(ep.name) + (ep.main ? '<em class="adm-main-tag">主入口</em>' : "") + "</span>" +
+            '<span class="adm-mod-hint">' + esc(ep.hint) + "</span>" +
+          "</span>" +
+          '<span class="adm-mod-flag is-on">启用中</span>';
+        modsWrap.appendChild(row);
+      });
+    }
+    function moduleChecks() { return $$(".adm-check", modsWrap); }
+    function selectedModuleIds() {
+      return moduleChecks().filter(function (c) { return c.checked && c.value; }).map(function (c) { return c.value; });
+    }
+    function syncCheckAll() {
+      var cs = moduleChecks();
+      var n = cs.filter(function (c) { return c.checked; }).length;
+      checkAll.checked = cs.length > 0 && n === cs.length;
+      checkAll.indeterminate = n > 0 && n < cs.length;
+    }
+
+    function renderCloudState() {
+      if (!cloudState) return;
+      if (REMOTE.ok) {
+        var when = "";
+        if (REMOTE.updatedAt) {
+          var t = new Date(REMOTE.updatedAt).getTime();
+          if (!isNaN(t)) when = " · 更新于 " + formatDateTime(t);
+        }
+        cloudState.textContent = "已同步" + when;
+        cloudState.classList.add("is-on");
+        cloudState.classList.remove("is-off");
+      } else {
+        cloudState.textContent = "未读取到云端配置，使用默认设置";
+        cloudState.classList.add("is-off");
+        cloudState.classList.remove("is-on");
+      }
+    }
+
+    function setPublishMsg(msg, kind) {
+      if (!publishMsg) return;
+      if (!msg) {
+        publishMsg.hidden = true;
+        publishMsg.textContent = "";
+        publishMsg.className = "adm-publish-msg";
+        return;
+      }
+      publishMsg.hidden = false;
+      publishMsg.textContent = msg;
+      publishMsg.className = "adm-publish-msg is-" + (kind || "info");
+    }
+    function noteDraftChanged() {
+      var dirty = adminDraftDirty();
+      if (dirty) setPublishMsg("草稿已更新，点击「保存并发布」后对所有访客生效", "info");
+      else setPublishMsg("", "info");
+    }
+
+    function syncAdminControls() {
+      if (!DRAFT) return;
+      detSwitch.checked = !!DRAFT.detection;
+      showSwitch.checked = !!DRAFT.showProbeNow;
+      $$(".adm-chip", freqWrap).forEach(function (ch) {
+        ch.classList.toggle("is-active", parseInt(ch.getAttribute("data-ms"), 10) === DRAFT.interval);
+      });
+      P.endpoints.forEach(function (ep) {
+        var row = modsWrap.querySelector('.adm-mod[data-mod="' + ep.id + '"]');
+        if (!row) return;
+        var on = DRAFT.modules[ep.id] !== false;
+        var flag = row.querySelector(".adm-mod-flag");
+        flag.textContent = on ? "启用中" : "已停用";
+        flag.classList.toggle("is-on", on);
+        flag.classList.toggle("is-off", !on);
+        row.classList.toggle("is-off", !on);
+      });
+      syncCheckAll();
+      var info = $("#adminSessionInfo");
+      if (info) {
+        var exp = parseInt(ssGet(KEYS.adminSession), 10) || 0;
+        var mins = Math.max(0, Math.ceil((exp - Date.now()) / 60000));
+        info.textContent = "已登录 · 约 " + mins + " 分钟内有效";
+      }
+      var dirty = adminDraftDirty();
+      if (dirtyBadge) dirtyBadge.hidden = !dirty;
+      if (saveBtn) {
+        saveBtn.disabled = saving || !dirty;
+        if (saveText) saveText.textContent = saving ? "正在发布…" : "保存并发布";
+      }
+      renderCloudState();
+    }
+
+    function saveAndPublish() {
+      if (saving) return;
+      if (!adminSessionValid(true)) { syncView(); return; }
+      if (!DRAFT) return;
+      var token = (tokenIn ? tokenIn.value.trim() : "") || readGhToken();
+      if (!token) {
+        setPublishMsg("请先填写 GitHub 写入令牌（仅授权本仓库 Contents 读写）", "error");
+        if (tokenIn) tokenIn.focus();
+        return;
+      }
+      if (!adminDraftDirty()) {
+        setPublishMsg("当前没有需要发布的更改", "info");
+        return;
+      }
+      saving = true;
+      setPublishMsg("正在提交到 GitHub…", "info");
+      syncAdminControls();
+      var payload = {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        detection: !!DRAFT.detection,
+        interval: DRAFT.interval,
+        modules: Object.assign({}, DRAFT.modules),
+        showProbeNow: !!DRAFT.showProbeNow
+      };
+      publishConfig(payload, token).then(function () {
+        saving = false;
+        ssSet(KEYS.ghToken, token);
+        if (rememberIn && rememberIn.checked) setStore(KEYS.ghToken, token);
+        else removeStore(KEYS.ghToken);
+        REMOTE.ok = true;
+        REMOTE.error = null;
+        REMOTE.updatedAt = payload.updatedAt;
+        applyRuntimeConfig(payload);
+        DRAFT = copyConfig(ACFG);
+        DRAFT_BASE = copyConfig(ACFG);
+        setPublishMsg("已提交到 GitHub，约 1 分钟内对所有访客生效", "ok");
+        toast("设置已发布：约 1 分钟内对所有访客生效", "online");
+        syncAdminControls();
+      }).catch(function (err) {
+        saving = false;
+        var msg = ghErrorText(err);
+        setPublishMsg(msg, "error");
+        toast("发布失败：" + msg, "offline");
+        syncAdminControls();
+      });
+    }
+
+    function showError(msg) {
+      if (!msg) { errBox.hidden = true; errBox.textContent = ""; return; }
+      errBox.hidden = false;
+      errBox.textContent = msg;
+    }
+    function setSubmitting(on) {
+      submitting = !!on;
+      submitBtn.disabled = submitting || adminGuard().until > Date.now();
+      submitText.textContent = submitting ? "校验中…" : "登录后台";
+    }
+    function renderLock() {
+      window.clearInterval(lockTimer);
+      var left = adminGuard().until - Date.now();
+      if (left > 0) {
+        submitBtn.disabled = true;
+        showError("尝试次数过多，请 " + Math.ceil(left / 1000) + " 秒后再试");
+        lockTimer = window.setInterval(function () {
+          var l = adminGuard().until - Date.now();
+          if (l > 0) { showError("尝试次数过多，请 " + Math.ceil(l / 1000) + " 秒后再试"); }
+          else { window.clearInterval(lockTimer); submitBtn.disabled = false; showError(""); }
+        }, 1000);
+      } else {
+        submitBtn.disabled = submitting;
+      }
+    }
+    function syncView() {
+      var logged = adminSessionValid(false);
+      form.hidden = logged;
+      panel.hidden = !logged;
+      if (logged) {
+        showError("");
+        if (tokenIn && !tokenIn.value) {
+          var stored = readGhToken();
+          if (stored) tokenIn.value = stored;
+        }
+        if (rememberIn) rememberIn.checked = !!getStore(KEYS.ghToken);
+        syncAdminControls();
+      } else {
+        passIn.value = "";
+        renderLock();
+      }
+      modal.setAttribute("data-view", logged ? "panel" : "login");
+    }
+
+    function openModal() {
+      lastFocus = document.activeElement;
+      modal.hidden = false;
+      document.body.classList.add("admin-open");
+      syncView();
+      window.setTimeout(function () {
+        var target = adminSessionValid(false) ? panel.querySelector("button, input") : (userIn.value ? passIn : userIn);
+        if (target) { try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); } }
+      }, 40);
+    }
+    function closeModal() {
+      if (modal.hidden) return;
+      modal.hidden = true;
+      document.body.classList.remove("admin-open");
+      showError("");
+      if (lastFocus && lastFocus.focus) { try { lastFocus.focus({ preventScroll: true }); } catch (e) { try { lastFocus.focus(); } catch (e2) {} } }
+    }
+
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      if (submitting) return;
+      var u = userIn.value.trim(), p = passIn.value;
+      if (!u || !p) { showError("请输入管理员账号和密码"); (u ? passIn : userIn).focus(); return; }
+      var g = adminGuard();
+      if (g.until > Date.now()) { renderLock(); return; }
+      var guard = window.__ykGuard;
+      if (!guard || typeof guard.verify !== "function") { showError("登录校验组件未加载，请刷新页面重试"); return; }
+      setSubmitting(true);
+      showError("");
+      guard.verify(u, p).then(function (ok) {
+        setSubmitting(false);
+        if (ok) {
+          saveAdminGuard({ fails: 0, until: 0 });
+          ssSet(KEYS.adminSession, String(Date.now() + ADMIN.sessionMs));
+          userIn.value = ""; passIn.value = "";
+          passIn.type = "password";
+          eyeBtn.classList.remove("is-on");
+          eyeBtn.setAttribute("aria-label", "显示密码");
+          syncView();
+          toast("已登录管理后台", "online");
+        } else {
+          g.fails = (g.fails || 0) + 1;
+          if (g.fails >= ADMIN.lockLimit) {
+            g.fails = 0;
+            g.until = Date.now() + ADMIN.lockMs;
+            saveAdminGuard(g);
+            passIn.value = "";
+            renderLock();
+          } else {
+            saveAdminGuard(g);
+            showError("账号或密码错误（还可尝试 " + (ADMIN.lockLimit - g.fails) + " 次）");
+            passIn.select();
+          }
+        }
+      }).catch(function () {
+        setSubmitting(false);
+        showError("当前环境无法完成校验，请使用 HTTPS 或本地服务器访问");
+      });
+    });
+
+    if (eyeBtn) {
+      eyeBtn.addEventListener("click", function () {
+        var show = passIn.type === "password";
+        passIn.type = show ? "text" : "password";
+        eyeBtn.classList.toggle("is-on", show);
+        eyeBtn.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+        passIn.focus();
+      });
+    }
+
+    if (openBtn) openBtn.addEventListener("click", openModal);
+    if (closeBtn) closeBtn.addEventListener("click", closeModal);
+    modal.addEventListener("click", function (e) {
+      if (e.target && e.target.getAttribute && e.target.getAttribute("data-admin-close") === "1") closeModal();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (modal.hidden) return;
+      if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
+      if (e.key === "Tab") {
+        var focusables = $$("button, input, select, a[href], [tabindex]", modal).filter(function (el) {
+          return !el.disabled && el.offsetParent !== null && !el.closest("[hidden]");
+        });
+        if (!focusables.length) return;
+        var first = focusables[0], last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    });
+
+    detSwitch.addEventListener("change", function () {
+      if (!adminSessionValid(true)) { syncView(); return; }
+      DRAFT.detection = detSwitch.checked;
+      noteDraftChanged();
+      syncAdminControls();
+    });
+    showSwitch.addEventListener("change", function () {
+      if (!adminSessionValid(true)) { syncView(); return; }
+      DRAFT.showProbeNow = showSwitch.checked;
+      noteDraftChanged();
+      syncAdminControls();
+    });
+    modsWrap.addEventListener("change", syncCheckAll);
+    checkAll.addEventListener("change", function () {
+      moduleChecks().forEach(function (c) { c.checked = checkAll.checked; });
+      syncCheckAll();
+    });
+    startSel.addEventListener("click", function () {
+      if (!adminSessionValid(true)) { syncView(); return; }
+      var ids = selectedModuleIds();
+      if (!ids.length) { toast("请先勾选要操作的模块", "idle"); return; }
+      var changed = setDraftModules(ids, true);
+      noteDraftChanged();
+      syncAdminControls();
+      if (!changed) toast("选中模块已处于启用状态", "idle");
+    });
+    stopSel.addEventListener("click", function () {
+      if (!adminSessionValid(true)) { syncView(); return; }
+      var ids = selectedModuleIds();
+      if (!ids.length) { toast("请先勾选要操作的模块", "idle"); return; }
+      var changed = setDraftModules(ids, false);
+      noteDraftChanged();
+      syncAdminControls();
+      if (!changed) toast("选中模块已处于停用状态", "idle");
+    });
+    resetBtn.addEventListener("click", function () {
+      if (!adminSessionValid(true)) { syncView(); return; }
+      DRAFT = defaultAdminConfig();
+      moduleChecks().forEach(function (c) { c.checked = true; });
+      setPublishMsg("已填入默认值，点击「保存并发布」后对所有访客生效", "info");
+      syncAdminControls();
+    });
+    if (saveBtn) saveBtn.addEventListener("click", saveAndPublish);
+    if (tokenIn) {
+      tokenIn.addEventListener("input", function () {
+        if (publishMsg && publishMsg.classList.contains("is-error")) setPublishMsg("", "info");
+      });
+    }
+    logoutBtn.addEventListener("click", function () {
+      ssDel(KEYS.adminSession);
+      ssDel(KEYS.ghToken);
+      setPublishMsg("", "info");
+      closeModal();
+      toast("已退出管理后台", "idle");
+    });
+
+    /* 在面板内操作时自动续期 */
+    ["pointerdown", "keydown", "input"].forEach(function (evt) {
+      panel.addEventListener(evt, function () { adminSessionValid(true); }, true);
+    });
+
+    /* 供云端配置加载 / 轮询刷新时调用 */
+    adminUI.onConfig = function (initial) {
+      if (initial || !adminDraftDirty()) {
+        DRAFT = copyConfig(ACFG);
+        DRAFT_BASE = copyConfig(ACFG);
+      }
+      syncAdminControls();
+    };
+    adminUI.onRemote = function () { syncAdminControls(); };
+    adminUI.isDirty = adminDraftDirty;
+
+    buildFreqChips();
+    buildModuleRows();
+    syncAdminControls();
   }
 
   /* ---------- 7. 导航高亮 / 回到顶部 / 入场动效 ---------- */
@@ -1205,6 +2020,7 @@
     initNav();
     tiltApi = initTilt();
     initProbe();
+    initAdmin();
   }
 
   if (document.readyState === "loading") {

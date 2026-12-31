@@ -186,6 +186,7 @@
               <svg class="orb-ico ico-online" viewBox="0 0 24 24"><path d="m5 12.6 4.4 4.4L19 7.4"/></svg>
               <svg class="orb-ico ico-degraded" viewBox="0 0 24 24"><path d="M12 3.6 2.9 19.4h18.2z"/><path d="M12 9.6v4.6"/><circle cx="12" cy="16.8" r=".9" fill="currentColor" stroke="none"/></svg>
               <svg class="orb-ico ico-offline" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.6 8.6 6.8 6.8M15.4 8.6l-6.8 6.8"/></svg>
+              <svg class="orb-ico ico-paused" viewBox="0 0 24 24"><path d="M9 5.5v13M15 5.5v13"/></svg>
             </span>
           </div>
           <div class="status-summary">
@@ -326,6 +327,10 @@
       </div>
       <div class="footer-actions">
         <button class="link-btn" id="fxToggle" type="button" aria-pressed="true">粒子特效：开</button>
+        <button class="link-btn link-admin" id="adminOpen" type="button" title="管理后台" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.6"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5"/></svg>
+          <span>管理</span>
+        </button>
       </div>
     </div>
   </footer>
@@ -357,6 +362,138 @@
 
   <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 
+  <!-- ===== 管理后台（登录 + 检测控制） ===== -->
+  <div class="admin-modal" id="adminModal" hidden>
+    <div class="admin-backdrop" data-admin-close="1"></div>
+    <section class="admin-panel glass" role="dialog" aria-modal="true" aria-labelledby="adminTitle" tabindex="-1">
+      <header class="admin-head">
+        <div>
+          <span class="kicker">ADMIN CONSOLE</span>
+          <h2 id="adminTitle">管理后台</h2>
+        </div>
+        <button class="admin-close" id="adminClose" type="button" aria-label="关闭管理后台" title="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+
+      <!-- 登录视图 -->
+      <form class="admin-login" id="adminLoginForm" novalidate>
+        <p class="admin-tip">请输入管理员账号与密码。凭据仅以加盐摘要形式保存在页面代码中，在本地完成校验；连续 5 次失败将临时锁定 60 秒。</p>
+        <label class="admin-field" for="adminUser">
+          <span>管理员账号</span>
+          <input id="adminUser" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="请输入账号" maxlength="64">
+        </label>
+        <label class="admin-field" for="adminPass">
+          <span>管理员密码</span>
+          <span class="admin-pass">
+            <input id="adminPass" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" maxlength="128">
+            <button class="admin-eye" id="adminEye" type="button" aria-label="显示密码" title="显示 / 隐藏密码">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+            </button>
+          </span>
+        </label>
+        <p class="admin-error" id="adminError" role="alert" hidden></p>
+        <button class="btn btn-primary admin-submit" id="adminSubmit" type="submit">
+          <span id="adminSubmitText">登录后台</span>
+        </button>
+      </form>
+
+      <!-- 已登录：管理面板 -->
+      <div class="admin-body" id="adminPanel" hidden>
+        <div class="admin-status">
+          <div class="admin-status-row">
+            <span>云端配置</span>
+            <b id="admCloudState">读取中…</b>
+          </div>
+          <div class="admin-status-row">
+            <span>会话状态</span>
+            <b id="adminSessionInfo">已登录</b>
+          </div>
+        </div>
+
+        <section class="admin-sec">
+          <div class="admin-sec-head">
+            <div class="admin-row-info">
+              <b>检测总开关</b>
+              <span>关闭后所有访客的页面都停止探测与自动刷新，进入「检测已暂停」</span>
+            </div>
+            <label class="switch" title="检测总开关">
+              <input type="checkbox" id="admDetection" aria-label="检测总开关">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="admin-sec">
+          <div class="admin-row-info">
+            <b>检测频率</b>
+            <span>对所有访客生效的自动刷新间隔；设为「关闭」时仅保留手动检测</span>
+          </div>
+          <div class="adm-freq" id="adminFreq" role="group" aria-label="检测频率"></div>
+        </section>
+
+        <section class="admin-sec">
+          <div class="admin-row-info">
+            <b>模块检测</b>
+            <span>勾选需要操作的模块，再点击「启动选中」或「关闭选中」；停用的模块对所有访客都不再探测</span>
+          </div>
+          <div class="adm-mods" id="adminModules"></div>
+          <div class="adm-btns">
+            <button class="btn btn-primary btn-sm" id="admStartSel" type="button">启动选中</button>
+            <button class="btn btn-glass btn-sm" id="admStopSel" type="button">关闭选中</button>
+            <label class="adm-all"><input type="checkbox" id="admCheckAll" class="adm-check"> 全选</label>
+          </div>
+        </section>
+
+        <section class="admin-sec">
+          <div class="admin-sec-head">
+            <div class="admin-row-info">
+              <b>「立即检测」按钮</b>
+              <span>控制页头手动检测按钮的显示与隐藏</span>
+            </div>
+            <label class="switch" title="显示「立即检测」按钮">
+              <input type="checkbox" id="admShowProbe" aria-label="显示立即检测按钮">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="admin-sec">
+          <div class="admin-row-info">
+            <b>发布到 GitHub（全局生效）</b>
+            <span>保存时把设置写入仓库的 <code>config.json</code>，所有访客共享。需要 GitHub 细粒度令牌：仅授权本仓库、权限 Contents 为 Read and write</span>
+          </div>
+          <label class="admin-field" for="admToken">
+            <span>GitHub 写入令牌</span>
+            <span class="admin-pass">
+              <input id="admToken" name="gh-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="github_pat_… 或 ghp_…">
+            </span>
+          </label>
+          <div class="adm-publish-row">
+            <label class="adm-remember"><input type="checkbox" id="admRemember" class="adm-check"> 在这台设备记住令牌</label>
+            <a class="adm-token-link" id="admTokenLink" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">去生成令牌</a>
+          </div>
+          <p class="admin-note">令牌只保存在当前浏览器，只会发送给 api.github.com；不勾选「记住」时关闭标签页即失效。</p>
+          <p class="adm-publish-msg" id="admPublishMsg" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <p class="admin-note">设置以仓库 <code>config.json</code> 为准：发布后所有访客的页面都会按新设置检测（GitHub Pages 约 1 分钟内重建完成）；已打开的页面每 60 秒同步一次云端配置。</p>
+
+        <div class="admin-actions">
+          <div class="adm-action-group">
+            <button class="btn btn-glass btn-sm" id="adminReset" type="button">恢复默认值</button>
+            <span class="adm-dirty" id="admDirty" hidden>有未发布的更改</span>
+          </div>
+          <div class="adm-action-group">
+            <button class="btn btn-primary btn-sm" id="adminSave" type="button" disabled><span id="adminSaveText">保存并发布</span></button>
+            <button class="btn btn-glass btn-sm" id="adminLogout" type="button">退出登录</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="./assets/admin-auth.js" defer></script>
   <script src="./assets/data.js" defer></script>
   <script src="./assets/app.js" defer></script>
 </body>

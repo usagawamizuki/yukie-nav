@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-31T04:30:00.000Z",
+  "detection": true,
+  "interval": 30000,
+  "modules": {
+    "home": true,
+    "guide": true,
+    "avatar": true
+  },
+  "showProbeNow": true
+}

@@ -68,5 +68,21 @@ window.YUKIE_NAV = {
     { icon: "trend",    accent: "indigo", title: "延迟趋势", text: "记录每次往返耗时并绘制曲线，标注平均延迟与离线点。" },
     { icon: "refresh",  accent: "amber",  title: "自动刷新", text: "支持 10 / 30 / 60 秒自动检测；掉线自动加快重试，状态变化即时提醒。" },
     { icon: "clock",    accent: "pink",   title: "本地记录", text: "最近 30 次检测保存在浏览器本地，关掉页面再回来也能看到历史。" }
-  ]
+  ],
+
+  /* ---------- 管理后台 · 云端配置（服务端生效） ---------- */
+  admin: {
+    repo: "usagawamizuki/yukie-nav",              // GitHub 仓库（owner/name）
+    branch: "main",                                // Pages 发布分支
+    configPath: "config.json",                     // 管理设置存放的文件
+    tokenUrl: "https://github.com/settings/personal-access-tokens/new"
+  },
+
+  /* ---------- 管理设置的默认值（config.json 读取失败时使用） ---------- */
+  defaults: {
+    detection: true,
+    interval: 30000,
+    modules: { home: true, guide: true, avatar: true },
+    showProbeNow: true
+  }
 };
